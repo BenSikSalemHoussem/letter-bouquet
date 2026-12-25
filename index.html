@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Letter bouquet</title>
+<meta name="claude:search" content="An interactive 3D bouquet of roses built entirely from glowing letters. It blooms rose by rose on a black ground, then you drag to turn it, zoom, and tap to send light through the petals. A small panel changes the name on the gift tag, the message and the rose colour. Also: ASCII flowers, digital roses, animated greeting card, WebGL text art.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Spline+Sans+Mono:wght@400;600&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#050103;--ink:#ffe3ec;--accent:#ff3d86;--font:"Spline Sans Mono",ui-monospace,Menlo,monospace}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--font);overflow:hidden;position:relative}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#gl{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#gl:active{cursor:grabbing}
+h1,#msg{position:absolute;left:16px;right:16px;margin:0;text-align:center;font-weight:400;pointer-events:none;overflow-wrap:anywhere;text-shadow:0 0 18px var(--accent)}
+h1{top:max(26px,3.5vh);font-size:clamp(17px,2.4vw,24px);transition:opacity 1.2s}
+#msg{bottom:88px;font-size:clamp(18px,2.6vw,26px);min-height:1.5em}
+#msg i{display:inline-block;width:.8em;height:.8em;margin-left:.4em;vertical-align:-.06em;background:var(--accent);clip-path:path("M8 15C-6 5 3-3 8 3C13-3 22 5 8 15Z");width:16px;height:16px}
+#string{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#tag{position:absolute;left:0;top:0;pointer-events:none;transform-origin:0 50%;padding:7px 16px 7px 26px;border:1px solid #ffe3ecd0;border-radius:6px;background:#1c0a13ee;font-size:14px;white-space:nowrap;max-width:44vw;overflow:hidden;text-overflow:ellipsis;opacity:0}
+#tag::before{content:"";position:absolute;left:10px;top:50%;width:7px;height:7px;margin-top:-4px;border:1px solid var(--ink);border-radius:50%}
+nav{position:absolute;bottom:max(20px,env(safe-area-inset-bottom,0px));left:0;right:0;display:flex;justify-content:center;gap:10px}
+nav button,#panel button.done{min-height:44px;padding:0 20px;border-radius:22px;border:1px solid #ffe3ec55;background:#1c0a13cc;cursor:pointer;font-size:15px}
+nav button:hover{border-color:var(--ink)}
+#panel{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);width:min(400px,calc(100% - 24px));padding:18px;border-radius:16px;background:#1c0a13f5;border:1px solid #ffe3ec40;display:grid;gap:14px}
+#panel[hidden]{display:none}
+label{display:grid;gap:5px;font-size:14px}
+input{width:100%;height:46px;padding:0 12px;font-size:16px;background:#050103;border:1px solid #ffe3ec55;border-radius:8px}
+#sw{display:flex;gap:10px}
+#sw button{flex:1;height:44px;border-radius:8px;border:1px solid transparent;cursor:pointer;font-size:14px;color:#24000e;font-weight:600}
+#sw button[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:2px}
+#panel p{margin:0;font-size:13px;opacity:.75}
+#panel button.done{background:var(--ink);color:#24000e;font-weight:600}
+</style>
+</head>
+<body>
+<canvas id="gl" role="img" aria-label="A bouquet of roses made of glowing letters, tied with a ribbon"></canvas>
+<svg id="string" aria-hidden="true"><path fill="none" stroke="#ffe3ec" stroke-opacity=".8"/></svg>
+<div id="tag"></div>
+<h1 id="open">A bouquet that never wilts</h1>
+<div id="msg" aria-live="polite"></div>
+<nav id="nav"><button id="edit">Make it yours</button><button id="replay">Bloom again</button></nav>
+<form id="panel" hidden>
+  <label for="who">Who it's for<input id="who" maxlength="24" autocomplete="off"></label>
+  <label for="text">Message<input id="text" maxlength="48" autocomplete="off"></label>
+  <div id="sw" role="group" aria-label="Rose colour"></div>
+  <p>The petals are written with these words. Changes stay on this device.</p>
+  <button class="done">Done</button>
+</form>
+<script>
+{
+/* ---- Edit these three to change the bouquet for everyone ---- */
+const DEFAULTS={who:'you',text:'Yours, in every season',theme:'pink'};
+
+const THEMES={ // core, mid, outer petal colours, then the glow
+  pink:{c:[1,.09,.42],m:[1,.27,.56],o:[1,.55,.75],g:[1,.13,.47],css:'#ff5c9d'},
+  red:{c:[.82,.03,.12],m:[.98,.16,.24],o:[1,.5,.52],g:[.95,.07,.16],css:'#f2404f'},
+  white:{c:[1,.74,.72],m:[1,.88,.85],o:[1,.97,.95],g:[.85,.6,.62],css:'#fff1ec'},
+  violet:{c:[.5,.12,.92],m:[.68,.38,1],o:[.86,.72,1],g:[.52,.2,.95],css:'#b07bff'}
+};
+const $=i=>document.getElementById(i),KEY='letter-bouquet';
+let S={...DEFAULTS};
+try{S={...S,...JSON.parse(localStorage.getItem(KEY)||'{}')}}catch{}
+if(!THEMES[S.theme])S.theme='pink';
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch{}};
+const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const END=11;
+
+/* ---- Geometry: every point is one letter ---- */
+let seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+const {sin,cos,PI,abs,max,min,pow,hypot,round}=Math;
+const V=[],W=[]; // vertex floats; index of the letter each point takes from the words
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{const l=hypot(...a)||1;return a.map(x=>x/l)};
+const lerp=(a,b,t)=>a+(b-a)*t;
+// kind: 0 rose, 1 leaf or stem, 2 paper, 3 ribbon, 4 drifting petal
+function add(open,shut,n,kind,delay,size,t,v,word){V.push(...open,...shut,...n,kind,delay,size,t,v,rnd());W.push(word)}
+
+function rose(center,dir,R,s,delay){
+  const up=norm(dir),x=norm(cross(abs(up[1])>.95?[0,0,1]:[0,1,0],up)),z=cross(x,up);
+  const put=p=>[0,1,2].map(i=>center[i]+R*(x[i]*p[0]+up[i]*p[1]+z[i]*p[2]));
+  const turn=n=>norm([0,1,2].map(i=>x[i]*n[0]+up[i]*n[1]+z[i]*n[2]));
+  const counts=[2,3,3,4,5,5,6],K=counts.length;
+  counts.forEach((n,k)=>{
+    const f=k/(K-1),rad0=.15+.85*pow(f,1.25),H=.5*(1-f*.5),half=PI/n*1.3;
+    for(let j=0;j<n;j++){
+      const th0=k*2.4+j/n*2*PI+rnd()*.2,ph=rnd()*6,rad=rad0*(1+(rnd()-.5)*.13*f),lift=(rnd()-.5)*.08*f;
+      const at=(u,v,b)=>{
+        const vv=v*(1-.16*pow(abs(u),3));
+        const spread=lerp(.45+.55*sin(vv*PI/2),.42+.58*pow(vv,1.35),f);
+        let r=rad*spread*(1-.42*(1-f)*pow(vv,3))*(1+.07*u);
+        let y=H*sin(vv*(1.45+.25*f))-.2*f*pow(vv,7)-.2*f+.08+lift*vv;
+        r+=.045*f*sin(5*u+ph)*vv*vv; y+=.05*f*cos(4*u+ph)*vv*vv;
+        const br=.27*(.35+.65*f)*(1-.55*vv*vv+.35*sin(vv*PI)),by=vv*.72-.22;
+        const th=th0+u*half*(.62+.38*sin(min(1,vv*1.2)*PI/2));
+        r=lerp(br,r,b);y=lerp(by,y,b);
+        return[r*cos(th),y,r*sin(th)]};
+      const rows=max(5,round((rad*.95+.25)*R/s)),cols=max(6,round(2*half*rad*R/s));
+      for(let a=0;a<=rows;a++)for(let c=0;c<=cols;c++){
+        const v=.12+.88*a/rows,u=c/cols*2-1,p=at(u,v,1);
+        const nn=turn(cross(sub(at(u+.02,v,1),p),sub(at(u,v+.02,1),p)));
+        add(put(p),put(at(u,v,0)),nn,0,delay,s*1.42,f,v,cols-c+a*5+j*7);
+      }
+    }
+  });
+}
+const NECK=-2.35;
+const ROSES=[[[0,.55,0],[0,1,.12],1.06,.043,0]];
+for(let i=0;i<6;i++){
+  const a=PI/2+i*PI/3+PI/6,t=.72+(i%2)*.1;
+  ROSES.push([[1.28*cos(a),-.08-(i%2)*.1,1.28*sin(a)],[sin(t)*cos(a),cos(t),sin(t)*sin(a)],.84+(i%3)*.03,.05,4+[0,3,1,4,2,5][i]*.6]);
+}
+ROSES.forEach(r=>rose(...r));
+
+// stems
+for(const [c] of ROSES)for(let a=0;a<=46;a++)for(let b=0;b<7;b++){
+  const t=a/46,th=b/7*2*PI,n=[cos(th),0,sin(th)],r=.055;
+  const p=[lerp(c[0]*.1,c[0]*.92,pow(t,1.3))+n[0]*r,lerp(NECK-.2,c[1]-.3,t),lerp(c[2]*.1,c[2]*.92,pow(t,1.3))+n[2]*r];
+  add(p,p,n,1,2+t*1.4,.07,.35,.5,a+b*3);
+}
+// leaves: a collar under the roses, plus a few between them
+for(let i=0;i<64;i++){
+  const a=i*2.399,q=i/64,R=1.58+.42*sin(q*PI)+rnd()*.12,y=-.62-q*.75,L=.24+rnd()*.08;
+  const rr=R*(1-q*.36),c=[rr*cos(a),y,rr*sin(a)],o=norm([cos(a),1+rnd()*.8,sin(a)]),s=norm(cross([0,1,0],o)),n=norm(cross(o,s));
+  for(let e=-6;e<=6;e++)for(let g=-6;g<=6;g++){
+    const u=e/6,w=g/6*(.72-.2*u);if(u*u+pow(w/(.72-.2*u),2)*(1-.2*u)>1.02)continue;
+    const p=[0,1,2].map(k=>c[k]+L*(o[k]*u+s[k]*w+n[k]*(abs(w)*.3-u*u*.2)));
+    add(p,c,n,1,2.7+rnd()*.3+q*.5,.062,.4+.6*abs(w)+(g?0:.5),1,e*3+g);
+  }
+}
+// paper: flares up from the neck, and a skirt below it
+const paper=(y,th)=>{
+  if(y>NECK){const t=(y-NECK)/2.15;return .3+1.62*pow(t,.82)+.05*t*sin(th*9)+.03*sin(th*4)}
+  return .3+.36*pow((NECK-y)/1.25,.8)+.025*sin(th*14)};
+for(let a=0;a<78;a++){
+  const y=NECK-1.25+a*.0437,cols=round(2*PI*paper(y,0)/.082);
+  for(let c=0;c<cols;c++){
+    const th=c/cols*2*PI+(a%2)*.03,top=NECK+1.95+.2*sin(th*5);if(y>top)continue;
+    const r=paper(y,th),p=[r*cos(th),y,r*sin(th)],t=abs(y-NECK);
+    const edge=max(0,1-(top-y)/.16);
+    if(!edge&&y>NECK+.7&&rnd()<.45)continue;
+    add(p,[r*2.2*cos(th+1),y+.9,r*2.2*sin(th+1)],[cos(th),.1,sin(th)],2,2.2+t*.65,.058,min(1,.55+edge*.5)+max(0,.4-t)*.8,sin(th*14)*.5+.5,c+a*3);
+  }
+}
+// ribbon: strips swept along a curve
+function strip(curve,side,width,len,delay){
+  const m=round(len/.036),k=5;
+  for(let a=0;a<=m;a++)for(let b=0;b<k;b++){
+    const t=a/m,p=curve(t),q=curve(min(1,t+.01)),pr=curve(max(0,t-.01)),d=norm(sub(q,pr)),w=(b/(k-1)-.5)*width(t),sd=side(t),n=norm(cross(d,sd));
+    add([0,1,2].map(i=>p[i]+sd[i]*w),[0,NECK,.36],n,3,delay+t*.5,.05,b===0||b===k-1?1:.55,t,a+b*4);
+  }
+}
+strip(t=>[.35*cos(t*2*PI),NECK,.35*sin(t*2*PI)],()=>[0,1,0],()=>.2,2.2,3.2);
+for(const s of[-1,1]){
+  strip(t=>{const a=t*2*PI;return[s*(.44-.44*cos(a)),NECK+.02+.22*sin(a)+.1*(1-cos(a)),.43+.12*sin(a/2)]},t=>norm([-s*cos(t*2*PI),sin(t*2*PI),.4]),t=>.13+.06*sin(t*PI),2,3.5);
+  strip(t=>[s*(.03+.4*pow(t,.8)+.03*sin(t*7)),NECK-1.5*t,.43+.3*t+.05*sin(t*6)],()=>[1,.12*s,0],t=>.12+.07*t,1.55,3.6);
+}
+for(let i=0;i<60;i++){const a=i*2.4,h=1-2*i/60,r=Math.sqrt(1-h*h),n=[r*cos(a),h,r*sin(a)];
+  add([n[0]*.1,NECK+n[1]*.12,.46+n[2]*.07],[0,NECK,.36],n,3,3.5,.05,.8,.5,i)}
+// drifting petals
+for(let i=0;i<46;i++){
+  const sd=[rnd(),rnd(),rnd()],L=.07+rnd()*.07;
+  for(let e=-5;e<=5;e++)for(let g=-4;g<=4;g++){
+    const u=e/5,w=g/4*(.75+.2*u);if(u*u+w*w>1.05)continue;
+    add([L*u,L*(w*w+u*u)*.5,L*w],sd,[0,1,0],4,0,L*.42,.35+sd[1]*.5,.75+u*.2,e*3+g);
+  }
+}
+const N=W.length,data=new Float32Array(V);
+
+/* ---- WebGL ---- */
+const cv=$('gl'),gl=cv.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+if(!gl){$('open').textContent='This bouquet needs WebGL 2, which this browser has turned off.'}
+else{
+const prog=(vs,fs)=>{const p=gl.createProgram();
+  for(const[t,s]of[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){const o=gl.createShader(t);gl.shaderSource(o,'#version 300 es\nprecision highp float;\n'+s);gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));gl.attachShader(p,o)}
+  gl.linkProgram(p);const u={};for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){const n=gl.getActiveUniform(p,i).name;u[n]=gl.getUniformLocation(p,n)}
+  return{p,u}};
+const pts=prog(`
+layout(location=0)in vec3 aOpen;layout(location=1)in vec3 aShut;layout(location=2)in vec3 aN;
+layout(location=3)in vec3 aK;layout(location=4)in vec3 aT;layout(location=5)in float aG;
+uniform float T,yaw,pitch,dist,foc,asp,H,wave;uniform vec3 tgt,cC,cM,cO;
+out vec3 vCol;out float vBg,vFade;flat out float vG;flat out vec2 vZ;
+mat2 r2(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}
+void main(){
+  float k=aK.x,sz=aK.z;vec3 p,n=aN,col;float show=1.;
+  if(k>3.5){
+    p=aOpen;float t=T*(.5+aShut.z)+aShut.x*40.;
+    p.xy*=r2(t);p.yz*=r2(t*.7);n.xy*=r2(t);n.yz*=r2(t*.7);
+    vec3 c=vec3((aShut.x-.5)*9.+sin(t*.6)*.4,3.4-mod(aShut.y*8.+T*(.22+.2*aShut.z),8.),(fract(aShut.z*7.)-.5)*6.);
+    p+=c;
+  }else{
+    float dur=k<.5?2.6:1.;
+    float b=clamp((T-aK.y)/dur,0.,1.);b=1.-pow(1.-b,3.);
+    show=smoothstep(0.,.35,T-aK.y+(aK.y==0.?1.:0.));
+    if(k<.5)b=mix(aK.y==0.?.3:0.,1.,b);
+    p=mix(aShut,aOpen,b);p.y+=sin(T*.9+aOpen.x*1.3)*.012;
+    p.x+=sin(T*.7+p.y)*.012*(p.y+2.4);
+    p.xz*=r2(yaw);n.xz*=r2(yaw);
+  }
+  float lit=.5+.5*abs(dot(n,normalize(vec3(-.35,.75,.6))));
+  float w=length(aOpen-vec3(0.,.5,0.)),ring=k>3.5?0.:exp(-pow((w-wave)*2.6,2.));
+  if(k<.5||k>3.5){
+    col=aT.x<.45?mix(cC,cM,aT.x/.45):mix(cM,cO,(aT.x-.45)/.55);
+    col*=mix(.28,1.12,smoothstep(.3,1.,aT.y))*lit;vBg=mix(.6,.3,aT.x);
+  }else if(k<1.5){col=mix(vec3(.05,.24,.16),vec3(.16,.52,.36),aT.x)*lit;vBg=.3;}
+  else if(k<2.5){col=vec3(.95,.84,.82)*aT.x*mix(.5,1.,aT.y);vBg=0.;}
+  else{col=vec3(1.,.95,.9)*mix(.55,1.,aT.x)*(lit*1.3-.3);vBg=.34;}
+  col*=1.+ring*1.1;
+  p-=tgt;p.yz*=r2(-pitch);p.z-=dist;
+  vFade=show;vCol=col;vG=aG;
+  float d=-p.z,n0=.2,f0=40.;
+  gl_Position=vec4(p.x*foc/asp,p.y*foc,(d*(f0+n0)-2.*f0*n0)/(f0-n0),d);
+  gl_PointSize=max(2.,sz*foc*H*.5/d*(.4+.6*show));
+  // solid ground of each letter sits just behind it, so letters stay legible
+  vZ=vec2(1.,f0*n0/(f0-n0)*sz*.55/(d*d));
+  if(show<=0.||d<.4)gl_Position=vec4(9.,9.,9.,1.);
+}`,`
+in vec3 vCol;in float vBg,vFade;flat in float vG;flat in vec2 vZ;uniform sampler2D atlas;out vec4 o;
+void main(){
+  vec2 q=gl_PointCoord;float r=length(q-.5);
+  vec2 cell=vec2(mod(vG,16.),floor(vG/16.));
+  float a=texture(atlas,(cell+clamp(q,.02,.98))/16.).r;
+  float g=smoothstep(.25,.7,a);
+  if(g<.35&&(vBg<=0.||r>.5))discard;
+  gl_FragDepth=gl_FragCoord.z+(g>.35?0.:vZ.y);
+  o=vec4(mix(vCol*vBg,vCol*1.12+.05,g)*vFade,1.);
+}`);
+const quad=`out vec2 uv;void main(){uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(uv*2.-1.,0.,1.);}`;
+const blur=prog(quad,`in vec2 uv;uniform sampler2D s;uniform vec2 d;uniform float cut;out vec4 o;
+void main(){vec3 c=vec3(0);float t=0.;for(int i=-6;i<=6;i++){float w=exp(-float(i*i)/14.);vec3 x=texture(s,uv+d*float(i)).rgb;c+=max(x-cut,0.)*w;t+=w;}o=vec4(c/t,1.);}`);
+const comp=prog(quad,`in vec2 uv;uniform sampler2D s,b;uniform vec3 g;uniform float asp,amt;out vec4 o;
+void main(){vec2 p=(uv-vec2(.5,.6))*vec2(min(asp,1.2),1.);float a=exp(-dot(p,p)*9.);
+vec3 c=texture(s,uv).rgb+texture(b,uv).rgb*amt+g*a*.13+vec3(.012,.002,.007);
+c+=(fract(sin(dot(gl_FragCoord.xy,vec2(12.98,78.23)))*43758.5)-.5)/200.;o=vec4(c,1.);}`);
+
+const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+for(let i=0;i<5;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,60,i*12)}
+const gb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,gb);gl.bufferData(gl.ARRAY_BUFFER,N*4,gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(5);gl.vertexAttribPointer(5,1,gl.FLOAT,false,0,0);
+const empty=gl.createVertexArray();
+
+const atlas=gl.createTexture();
+function letters(){ // the petals are written with the name and the message
+  const own=[...(S.who+S.text).toLowerCase()].filter(c=>/[\p{L}\p{N}]/u.test(c));
+  const word=own.length?own:[...'rose'],set=[...new Set(word)].slice(0,250);
+  const c=document.createElement('canvas');c.width=c.height=1024;const x=c.getContext('2d');
+  x.fillStyle='#000';x.fillRect(0,0,1024,1024);x.fillStyle='#fff';x.textAlign='center';x.textBaseline='middle';
+  x.font='600 62px "Spline Sans Mono",ui-monospace,monospace';
+  set.forEach((ch,i)=>x.fillText(ch,(i%16)*64+32,(i>>4)*64+31,60));
+  gl.bindTexture(gl.TEXTURE_2D,atlas);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+  // few mip levels, so neighbouring cells never bleed in
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAX_LEVEL,3);gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+  const id=word.map(ch=>max(0,set.indexOf(ch))),L=id.length,g=new Float32Array(N);
+  for(let i=0;i<N;i++)g[i]=id[((W[i]%L)+L)%L];
+  gl.bindBuffer(gl.ARRAY_BUFFER,gb);gl.bufferSubData(gl.ARRAY_BUFFER,0,g);
+}
+
+const tex=(w,h)=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v);
+  const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return{t,f,w,h}};
+let A,B,C,zb,cw=0,ch=0,quality=1;
+function size(){
+  const dpr=min(devicePixelRatio||1,2)*quality,w=max(2,round(cv.clientWidth*dpr)),h=max(2,round(cv.clientHeight*dpr));
+  if(w===cv.width&&h===cv.height&&A)return;
+  for(const o of[A,B,C])if(o){gl.deleteTexture(o.t);gl.deleteFramebuffer(o.f)}if(zb)gl.deleteRenderbuffer(zb);
+  cv.width=w;cv.height=h;cw=cv.clientWidth;ch=cv.clientHeight;
+  A=tex(w,h);zb=gl.createRenderbuffer();gl.bindRenderbuffer(gl.RENDERBUFFER,zb);gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,w,h);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,zb);
+  B=tex(max(1,w>>2),max(1,h>>2));C=tex(B.w,B.h);
+}
+
+/* ---- Camera and drawing ---- */
+const FOC=2.6;let T=still?END+2:0,yaw=0,spin=0,pitch=.46,zoom=1,wave=99,typed=-1,last=0,slow=0;
+const ease=t=>{t=max(0,min(1,t));return t*t*(3-2*t)};
+const cam=()=>{
+  const asp=cw/ch,far=max(9.4,5.6/asp),e=ease((T-1.7)/3),near=max(3.1,3.3/asp);
+  return{asp,dist:lerp(near,far,e)/zoom,pitch:lerp(.62,pitch,e),tgt:[0,lerp(.5,-1.02,e),0]}};
+function project(p,c){
+  let[x,y,z]=p;[x,z]=[x*cos(yaw)+z*sin(yaw),z*cos(yaw)-x*sin(yaw)];y-=c.tgt[1];
+  [y,z]=[y*cos(c.pitch)-z*sin(c.pitch),y*sin(c.pitch)+z*cos(c.pitch)];
+  const d=c.dist-z;return[(x*FOC/c.asp/d+1)/2*cw,(1-y*FOC/d)/2*ch,z,d]}
+const pass=(P,to,fn)=>{gl.bindFramebuffer(gl.FRAMEBUFFER,to?to.f:null);gl.viewport(0,0,to?to.w:cv.width,to?to.h:cv.height);gl.useProgram(P.p);fn(P.u);gl.drawArrays(gl.TRIANGLES,0,3)};
+const bind=(i,t)=>{gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(gl.TEXTURE_2D,t)};
+function draw(){
+  size();const c=cam(),th=THEMES[S.theme],u=pts.u;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,A.f);gl.viewport(0,0,A.w,A.h);gl.enable(gl.DEPTH_TEST);gl.clearColor(0,0,0,1);gl.clear(16640);
+  gl.useProgram(pts.p);bind(0,atlas);gl.uniform1i(u.atlas,0);
+  for(const[k,v]of Object.entries({T,yaw,pitch:c.pitch,dist:c.dist,foc:FOC,asp:c.asp,H:A.h,wave}))gl.uniform1f(u[k],v);
+  gl.uniform3fv(u.tgt,c.tgt);gl.uniform3fv(u.cC,th.c);gl.uniform3fv(u.cM,th.m);gl.uniform3fv(u.cO,th.o);
+  gl.bindVertexArray(vao);gl.drawArrays(gl.POINTS,0,N);
+  gl.disable(gl.DEPTH_TEST);gl.bindVertexArray(empty);
+  const go=(src,dst,dx,dy,cut)=>pass(blur,dst,u=>{bind(0,src.t);gl.uniform1i(u.s,0);gl.uniform2f(u.d,dx/B.w,dy/B.h);gl.uniform1f(u.cut,cut)});
+  go(A,B,1,0,.2);go(B,C,0,1,0);go(C,B,2.2,0,0);go(B,C,0,2.2,0);
+  const end=ease((T-END+1)/1.5);
+  pass(comp,null,u=>{bind(0,A.t);bind(1,C.t);gl.uniform1i(u.s,0);gl.uniform1i(u.b,1);gl.uniform3fv(u.g,th.g);gl.uniform1f(u.asp,c.asp);gl.uniform1f(u.amt,.5+.3*end)});
+  // gift tag hangs from the knot
+  const k=project([.08,NECK,.5],c),s=ch*FOC/c.dist/2,on=ease((T-4)/.8)*ease(cos(yaw)*2.5+.2),tx=min(k[0]+.62*s,cw-$('tag').offsetWidth-10),ty=k[1]+.52*s,a=16+3*sin(T*1.3);
+  $('tag').style.cssText=`opacity:${on};transform:translate(${tx}px,${ty}px) rotate(${a}deg)`;
+  const p=$('string').firstElementChild;p.setAttribute('d',`M${k[0]} ${k[1]}Q${k[0]+.2*s} ${ty-.02*s} ${tx+14} ${ty+18}`);p.style.opacity=on;
+  $('open').style.opacity=T>2.6&&T<END-.5?1:0;
+  type();
+}
+function type(){
+  const all=[...S.text],n=max(0,min(all.length+1,Math.floor((T-END)*14)));if(n===typed)return;typed=n;
+  const m=$('msg');m.textContent=all.slice(0,n).join('');if(n>all.length&&n)m.append(document.createElement('i'));
+}
+function frame(now){
+  const dt=min(.05,(now-last)/1000||0);
+  if(last&&now-last>34&&now-last<400)slow++;else slow=max(0,slow-1);
+  if(slow>40&&quality>.5){quality*=.8;slow=0}
+  last=now;T+=dt;wave+=dt*3;
+  if(!drag){spin*=pow(.05,dt);yaw+=spin*dt;if(T>END)yaw+=dt*.1*ease((T-END)/3)}
+  draw();requestAnimationFrame(frame);
+}
+
+/* ---- Touch, mouse, keyboard ---- */
+let drag=null;const P=new Map();let gap=0;
+const again=()=>{if(still)draw()};
+const zoomBy=k=>{zoom=max(.7,min(3,zoom*k));again()};
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);P.set(e.pointerId,[e.clientX,e.clientY]);drag={x:e.clientX,y:e.clientY,m:0};gap=0};
+cv.onpointermove=e=>{
+  if(!P.has(e.pointerId)||!drag)return;P.set(e.pointerId,[e.clientX,e.clientY]);
+  if(P.size>1){const[a,b]=[...P.values()],d=hypot(a[0]-b[0],a[1]-b[1]);if(gap)zoomBy(d/gap);gap=d;drag.m=99;return}
+  const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;drag.m+=abs(dx)+abs(dy);
+  yaw+=dx*.008;spin=dx*.4;pitch=max(.05,min(1.25,pitch+dy*.005));again()};
+cv.onpointerup=cv.onpointercancel=e=>{P.delete(e.pointerId);if(drag&&drag.m<8&&e.type==='pointerup'){if(!still)wave=-.6;spin=0}
+  if(!P.size)drag=null;else{const[x,y]=[...P.values()][0];drag={x,y,m:99};gap=0}};
+cv.addEventListener('wheel',e=>{e.preventDefault();zoomBy(Math.exp(-e.deltaY*.0012))},{passive:false});
+addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){yaw+=e.key==='ArrowLeft'?-.15:.15;again()}
+  if(e.key==='Escape'&&!$('panel').hidden)panel(false)});
+
+function apply(){
+  $('tag').textContent='for '+(S.who.trim()||'you');document.documentElement.style.setProperty('--accent',THEMES[S.theme].css);
+  for(const b of $('sw').children)b.setAttribute('aria-pressed',b.dataset.t===S.theme);
+  letters();typed=-1;again()}
+function panel(open){$('panel').hidden=!open;$('nav').hidden=open;$('nav').style.display=open?'none':'';$('msg').style.visibility=open?'hidden':'';(open?$('who'):$('edit')).focus()}
+$('sw').innerHTML=Object.entries(THEMES).map(([k,t])=>`<button type="button" data-t="${k}" style="background:${t.css}">${k[0].toUpperCase()+k.slice(1)}</button>`).join('');
+$('sw').onclick=e=>{const t=e.target.dataset.t;if(t){S.theme=t;save();apply()}};
+$('who').value=S.who;$('text').value=S.text;
+$('who').oninput=$('text').oninput=()=>{S.who=$('who').value;S.text=$('text').value;save();apply()};
+$('edit').onclick=()=>panel(true);
+$('panel').onsubmit=e=>{e.preventDefault();panel(false)};
+$('replay').onclick=()=>{if(still)return draw();T=0;yaw=spin=0;zoom=1;pitch=.46;wave=99;typed=-1};
+if(still)$('replay').remove();
+const ro=new ResizeObserver(()=>{if(still)draw()});ro.observe(cv);
+apply();document.fonts?.load('600 62px "Spline Sans Mono"').then(letters).then(again).catch(()=>{});
+self.__seek=(t,y=0)=>{T=t;yaw=y;draw()};
+if(still)draw();else requestAnimationFrame(frame);
+}
+}
+</script>
+</body>
+</html>
